@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/sha256"
 	"crypto/tls"
@@ -329,6 +330,160 @@ func TestAnUntrustedUpstreamRefusesTheLeg(t *testing.T) {
 	rec := sink.waitFor(t, OutcomeError)
 	if !strings.Contains(rec.Error, "unknown authority") {
 		t.Errorf("the error is %q, which does not name the untrusted upstream", rec.Error)
+	}
+}
+
+// demandingUpstream stands a TLS upstream that requires a client
+// certificate, with the certificate the vault may hold: the upstream signs
+// with its own authority, which a verifying proxy takes in its Roots, and
+// the client certificate signs with another. The presented channel carries
+// the subject of whatever certificate the leg did stand behind.
+func demandingUpstream(t *testing.T) (addr string, rootsPEM []byte, clientPEM, clientKey string, presented chan string) {
+	t.Helper()
+	upstreamCA, err := CAEnsure(t.TempDir(), CAParams{CommonName: "upstream CA", Organization: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverLeaf, err := upstreamCA.MintLeaf("upstream.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientCA, err := CAEnsure(t.TempDir(), CAParams{CommonName: "client CA", Organization: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientLeaf, err := clientCA.MintLeaf("client.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	tlsLn := tls.NewListener(ln, &tls.Config{
+		Certificates: []tls.Certificate{serverLeaf},
+		ClientAuth:   tls.RequireAnyClientCert,
+	})
+	presented = make(chan string, 1)
+	go func() {
+		for {
+			c, err := tlsLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				br := bufio.NewReader(c)
+				_, _ = br.ReadString('\n')
+				for {
+					line, err := br.ReadString('\n')
+					if err != nil {
+						return
+					}
+					if line == "\r\n" {
+						break
+					}
+				}
+				// The handshake stands by the time the request could be read.
+				state := c.(*tls.Conn).ConnectionState()
+				name := ""
+				if len(state.PeerCertificates) > 0 {
+					name = state.PeerCertificates[0].Subject.CommonName
+				}
+				select {
+				case presented <- name:
+				default:
+				}
+				_, _ = c.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\nthe client stood"))
+			}(c)
+		}
+	}()
+	clientCertPEM, clientKeyPEM := leafPEM(t, clientLeaf)
+	return ln.Addr().String(), upstreamCA.CertPEM(), clientCertPEM, clientKeyPEM, presented
+}
+
+func TestAnMTLSLegStandsBehindTheVaultsCertificate(t *testing.T) {
+	addr, rootsPEM, clientPEM, clientKey, presented := demandingUpstream(t)
+	proxyCA, err := CAEnsure(t.TempDir(), CAParams{CommonName: "proxy CA", Organization: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vault := NewVault()
+	if err := vault.AddClientCert("client-cert", clientPEM, clientKey, HostScope{Hosts: []string{"upstream.example"}}); err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(rootsPEM) {
+		t.Fatal("the upstream authority is not PEM")
+	}
+	sink := &recordingSink{}
+	srv, err := New(Config{
+		Mode: Redirect, Listen: "127.0.0.1:0", Record: sink.add, CA: proxyCA, Roots: roots,
+		Vault: func(client string) *Vault { return vault },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	if got := tlsThrough(t, proxyCA, srv.Addr().String(), addr); !strings.Contains(got, "the client stood") {
+		t.Fatalf("the upstream's answer did not come back:\n%s", got)
+	}
+	select {
+	case name := <-presented:
+		if name != "client.example" {
+			t.Errorf("the upstream saw client certificate %q, want the vault's", name)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the upstream never saw the client's certificate")
+	}
+	rec := sink.waitFor(t, OutcomeIntercepted)
+	if len(rec.Injected) != 1 || rec.Injected[0] != "client-cert" {
+		t.Errorf("the record's injected list is %v, want the certificate's name", rec.Injected)
+	}
+}
+
+func TestAnOutOfScopeCertificateStaysOutOfTheLeg(t *testing.T) {
+	addr, rootsPEM, clientPEM, clientKey, _ := demandingUpstream(t)
+	proxyCA, err := CAEnsure(t.TempDir(), CAParams{CommonName: "proxy CA", Organization: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vault := NewVault()
+	if err := vault.AddClientCert("client-cert", clientPEM, clientKey, HostScope{Hosts: []string{"other.example"}}); err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(rootsPEM) {
+		t.Fatal("the upstream authority is not PEM")
+	}
+	sink := &recordingSink{}
+	srv, err := New(Config{
+		Mode: Redirect, Listen: "127.0.0.1:0", Record: sink.add, CA: proxyCA, Roots: roots,
+		Vault: func(client string) *Vault { return vault },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	// The leg asks upstream.example, the certificate covers other.example:
+	// nothing is presented, and the upstream that demands one refuses the
+	// leg, which the record states.
+	_ = tlsThrough(t, proxyCA, srv.Addr().String(), addr)
+	rec := sink.waitFor(t, OutcomeError)
+	if !strings.Contains(rec.Error, "certificate required") {
+		t.Errorf("the error is %q, which does not name the upstream's demand", rec.Error)
+	}
+	if len(rec.Injected) != 0 {
+		t.Errorf("the certificate is named though the leg did not stand behind it: %v", rec.Injected)
 	}
 }
 

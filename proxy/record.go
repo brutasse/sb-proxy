@@ -109,8 +109,10 @@ type Record struct {
 	// included, lowercased and sorted, duplicates included.
 	SentHeaders []string
 
-	// Injected are the vault secret names whose placeholder this request
-	// carried and the proxy replaced, for this connection's host.
+	// Injected are the vault secrets this request used: the secret names
+	// whose placeholder the request carried and the proxy replaced, for
+	// this connection's host, and the client certificate the upstream leg
+	// stood behind, when the vault held one.
 	Injected []string
 	// PassThrough are the vault secret names whose placeholder this
 	// request carried to a host the secret is not licensed for, or to a

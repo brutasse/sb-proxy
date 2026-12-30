@@ -21,8 +21,10 @@ import (
 // The server name is what the client said it meant: its SNI, which is also
 // the name the leaf was minted for, and a client that verified the leaf
 // against that name is a client that will accept the upstream being asked
-// for the same one.
-func (se *session) dialUpstream(target string) (net.Conn, error) {
+// for the same one. The client certificate, when the vault holds one for
+// the name the leg asks, stands with it: the pair is a fact of the
+// transport, and the record names it where it names the rest.
+func (se *session) dialUpstream(target string) (net.Conn, string, error) {
 	timeout := se.s.cfg.DialTimeout
 	if timeout <= 0 {
 		timeout = 30 * time.Second
@@ -40,16 +42,35 @@ func (se *session) dialUpstream(target string) (net.Conn, error) {
 		if se.sni != "" {
 			cfg.ServerName = se.sni
 		}
+		// The client certificate, when the vault holds one for the name the
+		// leg asks: the credential is scoped by the name, the way the
+		// consumer's rules were, and the name is the SNI — or the
+		// destination, where the client sent none.
+		name := se.sni
+		if name == "" {
+			name = se.dstHost
+		}
+		certName := ""
+		if name != "" {
+			if n, cert, ok := se.snap.certFor(name); ok {
+				cfg.Certificates = []tls.Certificate{cert}
+				certName = n
+			}
+		}
 		dialer := &net.Dialer{Timeout: timeout}
 		conn, err := tls.DialWithDialer(dialer, "tcp", target, cfg)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		se.upstreamVerified = !se.s.cfg.InsecureSkipVerify
-		return conn, nil
+		return conn, certName, nil
 	}
 	dialer := &net.Dialer{Timeout: timeout}
-	return dialer.DialContext(context.Background(), "tcp", target)
+	conn, err := dialer.DialContext(context.Background(), "tcp", target)
+	if err != nil {
+		return nil, "", err
+	}
+	return conn, "", nil
 }
 
 // upstreamResponse is a response the upstream sent, held apart from the

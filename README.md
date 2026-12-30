@@ -167,7 +167,18 @@ ph, _ := vault.Add("GITHUB_TOKEN", "ghp_...", proxy.HostScope{
 - A keep-alive connection can name a different host on every request, so
   the host and location checks run per request over the connection's frozen
   set. The record's `Injected` and `PassThrough` name the secrets a request
-  carried, never their values.
+  used — the placeholders it carried, and the client certificate its leg
+  stood behind — never their values.
+- **Client certificates**: `AddClientCert` registers an upstream-leg client
+  certificate under a name, scoped like a secret. There is no placeholder —
+  a certificate is a fact of the transport, not something the sandbox's
+  request carries, so there is nothing for the environment to hold. When
+  the leg asks a name the scope covers, the pair is presented to the
+  upstream and its name stands in the record's `Injected` where the
+  substituted secrets stand. The pair is parsed at registration, so a
+  certificate that would not stand fails at `AddClientCert`, not at the
+  dial that would fail on it; rotation is `SetClientCert`, under the same
+  snapshot contract.
 
 The body is scanned for placeholders with a bounded lookahead, so a read
 boundary can never split a placeholder without being held for the bytes

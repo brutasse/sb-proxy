@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -120,7 +121,7 @@ func (se *session) forward(w http.ResponseWriter, r *http.Request) {
 	}
 
 	target := se.requestTarget(r)
-	up, err := se.dialUpstream(target)
+	up, certName, err := se.dialUpstream(target)
 	if err != nil {
 		se.failForward(fmt.Errorf("reaching the upstream: %w", err))
 		return
@@ -140,7 +141,7 @@ func (se *session) forward(w http.ResponseWriter, r *http.Request) {
 	defer resp.Body.Close()
 
 	copied, _ := se.writeClientResponse(w, r, resp)
-	se.recordIntercepted(r, up, resp, body, copied)
+	se.recordIntercepted(r, up, resp, body, copied, certName)
 }
 
 // writeUpstreamRequest writes the request to the upstream as it arrived,
@@ -294,7 +295,10 @@ func schemeDefaultPort(scheme string) int {
 // recordIntercepted is the record for a request that went out and an answer
 // that came back, written at the answer's completion — for a stream, at the
 // stream's end, the way the stream's record arrived under the old writer.
-func (se *session) recordIntercepted(r *http.Request, up net.Conn, resp *upstreamResponse, body io.Reader, copied int64) {
+// certName is the client certificate the upstream leg stood behind, when
+// the vault held one for the host it asked, and it stands in the record's
+// injected list with the placeholders the request carried.
+func (se *session) recordIntercepted(r *http.Request, up net.Conn, resp *upstreamResponse, body io.Reader, copied int64, certName string) {
 	maskedURL, maskedParams := MaskedURL(se.recordURL(r))
 
 	var reqBody *Body
@@ -329,6 +333,12 @@ func (se *session) recordIntercepted(r *http.Request, up net.Conn, resp *upstrea
 	}
 	respType := headerValueOf(resp.Header, "Content-Type")
 
+	injected := se.subRes.names(se.subRes.injected)
+	if certName != "" {
+		injected = append(injected, certName)
+		sort.Strings(injected)
+	}
+
 	se.s.record(Record{
 		At:                nowSeconds(),
 		Outcome:           OutcomeIntercepted,
@@ -348,7 +358,7 @@ func (se *session) recordIntercepted(r *http.Request, up net.Conn, resp *upstrea
 		CredentialHeaders: CredentialHeaderNames(r.Header),
 		MaskedParams:      maskedParams,
 		SentHeaders:       SentHeaders(r.Header, r.Host),
-		Injected:          se.subRes.names(se.subRes.injected),
+		Injected:          injected,
 		PassThrough:       se.subRes.names(se.subRes.passed),
 		UpstreamVerified:  se.upstreamVerified,
 	})

@@ -2,6 +2,7 @@ package proxy
 
 import (
 	cryptorand "crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -58,7 +59,14 @@ type credential struct {
 	value       string
 	scope       HostScope
 	loc         Locations
+	kind        int
+	cert        tls.Certificate
 }
+
+const (
+	kindSecret = iota
+	kindClientCert
+)
 
 // NewVault makes an empty vault.
 func NewVault() *Vault {
@@ -89,6 +97,29 @@ func (v *Vault) Add(name, value string, scope HostScope, loc Locations) (string,
 	return placeholder, nil
 }
 
+// AddClientCert registers the upstream leg's client certificate under name,
+// scoped like a secret but without a placeholder: the certificate is a fact
+// of the transport, not something the sandbox's request carries, so the
+// vault holds it and the proxy presents it. The pair is parsed here, because
+// a certificate that would not stand is known at registration, not at the
+// dial that fails on it.
+func (v *Vault) AddClientCert(name, certPEM, keyPEM string, scope HostScope) error {
+	if name == "" {
+		return errors.New("a credential needs the name its environment variable carries")
+	}
+	cert, err := tls.X509KeyPair([]byte(certPEM), []byte(keyPEM))
+	if err != nil {
+		return fmt.Errorf("%s: the client certificate would not stand: %v", name, err)
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if _, taken := v.creds[name]; taken {
+		return fmt.Errorf("%s: the name is already taken in this vault", name)
+	}
+	v.creds[name] = &credential{name: name, scope: scope, kind: kindClientCert, cert: cert}
+	return nil
+}
+
 // Set replaces a credential's value, live. Running connections keep the
 // snapshot they took when they started; the new value applies to the
 // connections that start after, which is the rotation contract — no
@@ -100,7 +131,31 @@ func (v *Vault) Set(name, value string) error {
 	if !ok {
 		return fmt.Errorf("%s: no such credential in this vault", name)
 	}
+	if c.kind != kindSecret {
+		return fmt.Errorf("%s: a client certificate is replaced with SetClientCert", name)
+	}
 	c.value = value
+	return nil
+}
+
+// SetClientCert rotates a registered client certificate, live, under the
+// same rotation contract as Set: the new pair stands on the connections
+// that start after, and no connection mixes two versions.
+func (v *Vault) SetClientCert(name, certPEM, keyPEM string) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	c, ok := v.creds[name]
+	if !ok {
+		return fmt.Errorf("%s: no such credential in this vault", name)
+	}
+	if c.kind != kindClientCert {
+		return fmt.Errorf("%s: a secret is replaced with Set", name)
+	}
+	cert, err := tls.X509KeyPair([]byte(certPEM), []byte(keyPEM))
+	if err != nil {
+		return fmt.Errorf("%s: the client certificate would not stand: %v", name, err)
+	}
+	c.cert = cert
 	return nil
 }
 
@@ -128,6 +183,7 @@ func (v *Vault) Snapshot() *vaultSnap {
 		snap.creds = append(snap.creds, frozenCred{
 			name: c.name, placeholder: c.placeholder, value: c.value,
 			scope: c.scope, loc: c.loc,
+			kind: c.kind, cert: c.cert,
 		})
 	}
 	return snap
@@ -141,6 +197,40 @@ type frozenCred struct {
 	value       string
 	scope       HostScope
 	loc         Locations
+	kind        int
+	cert        tls.Certificate
+}
+
+// certFor is the snapshot's answer to "does this upstream leg stand behind
+// a client certificate": the entry whose scope covers host, or nothing. A
+// certificate is transport, not substitution, so the entry it returns is
+// never part of a substitution list.
+func (v *vaultSnap) certFor(host string) (string, tls.Certificate, bool) {
+	if v == nil {
+		return "", tls.Certificate{}, false
+	}
+	for _, c := range v.creds {
+		if c.kind != kindClientCert {
+			continue
+		}
+		if hostInScope(host, c.scope) {
+			return c.name, c.cert, true
+		}
+	}
+	return "", tls.Certificate{}, false
+}
+
+// hostInScope says whether host stands in scope, case-insensitively.
+func hostInScope(host string, scope HostScope) bool {
+	if scope.Unrestricted {
+		return true
+	}
+	for _, h := range scope.Hosts {
+		if strings.EqualFold(h, host) {
+			return true
+		}
+	}
+	return false
 }
 
 // subsFor splits the frozen set for one request to host, at one location,
@@ -153,18 +243,11 @@ func (v *vaultSnap) subsFor(host string, loc int) (active, detect []subEntry) {
 		return nil, nil
 	}
 	for _, c := range v.creds {
-		entry := subEntry{name: c.name, placeholder: c.placeholder, value: c.value}
-		covered := c.scope.Unrestricted
-		if !covered {
-			for _, h := range c.scope.Hosts {
-				if strings.EqualFold(h, host) {
-					covered = true
-					break
-				}
-			}
+		if c.kind != kindSecret {
+			continue
 		}
-		on := (loc == locHeader && c.loc.Header) || (loc == locBody && c.loc.Body)
-		if covered && on {
+		entry := subEntry{name: c.name, placeholder: c.placeholder, value: c.value}
+		if hostInScope(host, c.scope) && ((loc == locHeader && c.loc.Header) || (loc == locBody && c.loc.Body)) {
 			active = append(active, entry)
 		} else {
 			detect = append(detect, entry)

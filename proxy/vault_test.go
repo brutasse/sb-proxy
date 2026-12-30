@@ -1,6 +1,10 @@
 package proxy
 
 import (
+	"bytes"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
 	"strings"
 	"testing"
 )
@@ -126,4 +130,98 @@ func equal(a, b []string) bool {
 		}
 	}
 	return true
+}
+
+// leafPEM renders a minted leaf as the PEM pair AddClientCert takes.
+func leafPEM(t *testing.T, leaf tls.Certificate) (string, string) {
+	t.Helper()
+	certPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Certificate[0]}))
+	der, err := x509.MarshalPKCS8PrivateKey(leaf.PrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))
+	return certPEM, keyPEM
+}
+
+func TestVaultClientCert(t *testing.T) {
+	ca, err := CAEnsure(t.TempDir(), CAParams{CommonName: "client CA", Organization: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := ca.MintLeaf("client.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM, keyPEM := leafPEM(t, leaf)
+	scope := HostScope{Hosts: []string{"upstream.example"}}
+
+	v := NewVault()
+	if err := v.AddClientCert("", certPEM, keyPEM, scope); err == nil {
+		t.Error("a nameless client certificate was accepted")
+	}
+	if err := v.AddClientCert("cert", certPEM, "not a key", scope); err == nil {
+		t.Error("a certificate that would not stand was accepted")
+	}
+	if err := v.AddClientCert("cert", certPEM, keyPEM, scope); err != nil {
+		t.Fatal(err)
+	}
+	_, err = v.Add("TOKEN", "v", scope, Locations{Header: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.AddClientCert("TOKEN", certPEM, keyPEM, scope); err == nil {
+		t.Error("a client certificate took a secret's name")
+	}
+
+	snap := v.Snapshot()
+	// The covered host substitutes the secret and carries the certificate;
+	// the other substitutes nothing, and the certificate never enters a
+	// substitution list — not even as a pass-through, because it has no
+	// placeholder to pass.
+	if active, detect := snap.subsFor("upstream.example", locHeader); len(active) != 1 || len(detect) != 0 {
+		t.Errorf("covered host: active %d, detect %d", len(active), len(detect))
+	}
+	if active, detect := snap.subsFor("other.com", locHeader); len(active) != 0 || len(detect) != 1 {
+		t.Errorf("uncovered host: active %d, detect %d", len(active), len(detect))
+	}
+	if _, _, ok := snap.certFor("upstream.example"); !ok {
+		t.Error("the covered host did not find its certificate")
+	}
+	if _, _, ok := snap.certFor("UPSTREAM.EXAMPLE"); !ok {
+		t.Error("the scope match is case-sensitive")
+	}
+	if _, _, ok := snap.certFor("other.com"); ok {
+		t.Error("the uncovered host found a certificate")
+	}
+
+	// The rotation stands on the connections that start after, the way the
+	// secret's does.
+	rotated, err := ca.MintLeaf("client-rotated.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rotPEM, rotKey := leafPEM(t, rotated)
+	if err := v.SetClientCert("cert", rotPEM, rotKey); err != nil {
+		t.Fatal(err)
+	}
+	snap2 := v.Snapshot()
+	if _, c, ok := snap2.certFor("upstream.example"); !ok || !bytes.Equal(c.Certificate[0], rotated.Certificate[0]) {
+		t.Error("the rotation did not stand on the new snapshot")
+	}
+	if _, c, _ := snap.certFor("upstream.example"); !bytes.Equal(c.Certificate[0], leaf.Certificate[0]) {
+		t.Error("the old snapshot rotated")
+	}
+
+	// The kind guards refuse the cross-wire rotation.
+	if err := v.Set("cert", "x"); err == nil {
+		t.Error("Set took a client certificate's value")
+	}
+	if err := v.SetClientCert("TOKEN", rotPEM, rotKey); err == nil {
+		t.Error("SetClientCert took a secret's name")
+	}
+	v.Remove("cert")
+	if _, _, ok := v.Snapshot().certFor("upstream.example"); ok {
+		t.Error("a removed certificate still stands")
+	}
 }
